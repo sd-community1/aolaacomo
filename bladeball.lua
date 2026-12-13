@@ -1,11 +1,10 @@
 --[[
-    Blade Ball - PulseUI Combat Hub (Real PulseUI v1.0.0 Integration)
+    Blade Ball - PulseUI Combat Hub v2.0 (Safe External Engine)
     Library: https://raw.githubusercontent.com/sd-community1/PulseUI-library/refs/heads/main/PulseUI.lua
-    Wiki:    https://sd-community1.github.io/PulseUI-library/
 ]]
 
 -- ============================================================================
--- 0. CLEANUP & RUNTIME STATE
+-- 0. SERVICES & CLEANUP REGISTRY
 -- ============================================================================
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -14,38 +13,50 @@ local UserInputService = game:GetService("UserInputService")
 local Stats = game:GetService("Stats")
 local CoreGui = game:GetService("CoreGui")
 
+local VirtualInputManager = nil
+pcall(function()
+	VirtualInputManager = game:GetService("VirtualInputManager")
+end)
+
 local LocalPlayer = Players.LocalPlayer
 
-if getgenv and getgenv().PULSEUI_BB_HUB_CLEANUP then
-	pcall(getgenv().PULSEUI_BB_HUB_CLEANUP)
+if getgenv and getgenv().PULSEUI_BB_V2_CLEANUP then
+	pcall(getgenv().PULSEUI_BB_V2_CLEANUP)
 end
 
 local State = {
 	Unloaded = false,
 	Master = true,
+
+	-- Auto Parry
 	AutoParry = false,
+	ParryMethod = "Hybrid", -- "Hybrid" | "InputOnly" | "RemoteOnly"
 	ParryOffsetMs = 15,
-	DetectionMode = "Closest", -- "Closest" | "First" | "OwnerFiltered"
+	DetectionMode = "Closest", -- "Closest" | "TargetedOnly" | "First"
 	ReactionWindow = 28,
 	PingComp = true,
+	HumanJitterMs = 8,
 	AssistedFallback = true,
 
+	-- Auto Spam
 	AutoSpam = false,
-	SpamIntervalMs = 85,
+	SpamIntervalMs = 95,
 	SpamCondition = "NearBall", -- "NearBall" | "InCombat" | "Always"
 	SpamMode = "Toggle", -- "Hold" | "Toggle" | "Burst"
-	SpamNearDist = 32,
-	BurstSize = 5,
+	SpamNearDist = 30,
+	BurstSize = 4,
 	BurstLeft = 0,
 	HoldFiring = false,
 	ToggleFiring = false,
 	SpamAccum = 0,
 
+	-- Dribble
 	Dribble = false,
-	DribbleWindowMs = 240,
+	DribbleWindowMs = 230,
 	DribbleMinSpeed = 35,
 	TimingBar = true,
 
+	-- Visuals
 	Visuals = true,
 	TrackBall = true,
 	DirArrow = true,
@@ -53,13 +64,15 @@ local State = {
 	TargetInfo = true,
 	IndicatorSize = 14,
 
+	-- Settings
 	PerfMode = false,
-	ConfigName = "bladeball_default",
+	ConfigName = "bladeball_v2",
 
-	-- Live telemetry
+	-- Live Telemetry
 	PingMs = 60,
 	LastParryClock = 0,
-	LastParryResult = "Idle",
+	NextCooldownSec = 0.16,
+	LastParryResult = "Standby",
 	ParryChain = 0,
 	PrevBallPart = nil,
 	PrevBallVel = Vector3.zero,
@@ -69,7 +82,6 @@ local State = {
 local Connections = {}
 local Drawings = {}
 local Instances = {}
-local RemoteHooks = {}
 
 local function AddConn(c)
 	if c then
@@ -93,13 +105,12 @@ local function AddInst(i)
 end
 
 -- ============================================================================
--- 1. LIVE GAME REVERSE-ENGINEERING & REMOTE RESOLUTION
+-- 1. SAFE BALL & REMOTE RESOLVER (NO CONTROLLER TAMPERING)
 -- ============================================================================
 local GameTargets = {
 	ParryRemote = nil,
 	SwingRemote = nil,
-	DashRemote = nil,
-	RemoteSummary = "Scanning...",
+	RemoteSummary = "Input Mode",
 }
 
 local function GetHRP()
@@ -131,74 +142,100 @@ local function UpdatePing()
 	return State.PingMs
 end
 
+-- Safely extracts a BasePart from a BasePart, Model, or Folder (avoids Folder.CFrame errors)
+local function ResolveBallPart(inst)
+	if not inst or not inst.Parent then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst
+	end
+	if inst:IsA("Model") then
+		return inst.PrimaryPart or inst:FindFirstChild("Ball") or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	if inst:IsA("Folder") then
+		return inst:FindFirstChild("Ball") or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
 local function ResolveRemotes()
-	local parryList, swingList, dashList = {}, {}, {}
-	for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-		if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-			local lower = string.lower(obj.Name)
-			if string.find(lower, "parry") or string.find(lower, "deflect") or string.find(lower, "block") then
-				table.insert(parryList, obj)
-			elseif string.find(lower, "swing") or string.find(lower, "slash") or string.find(lower, "hit") then
-				table.insert(swingList, obj)
-			elseif string.find(lower, "dash") or string.find(lower, "ability") then
-				table.insert(dashList, obj)
+	local parryFound, swingFound = nil, nil
+	pcall(function()
+		for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+			if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+				local lower = string.lower(obj.Name)
+				if not parryFound and (string.find(lower, "parry") or string.find(lower, "deflect") or string.find(lower, "block")) then
+					parryFound = obj
+				elseif not swingFound and (string.find(lower, "swing") or string.find(lower, "slash") or string.find(lower, "hit")) then
+					swingFound = obj
+				end
 			end
 		end
-	end
+	end)
 
-	GameTargets.ParryRemote = parryList[1] or swingList[1] or nil
-	GameTargets.SwingRemote = swingList[1] or parryList[1] or nil
-	GameTargets.DashRemote = dashList[1] or nil
-
-	if GameTargets.ParryRemote then
-		GameTargets.RemoteSummary = GameTargets.ParryRemote.Name
+	GameTargets.ParryRemote = parryFound
+	GameTargets.SwingRemote = swingFound or parryFound
+	if parryFound then
+		GameTargets.RemoteSummary = "Hybrid (" .. parryFound.Name .. " + Input)"
 	else
-		GameTargets.RemoteSummary = "None (Assisted)"
+		GameTargets.RemoteSummary = "Input (VirtualInput F)"
 	end
 end
 
-local function CollectBallParts()
-	local out = {}
-	local ballsFolder = workspace:FindFirstChild("Balls")
+local function CollectActiveBalls()
+	local parts = {}
+	local seen = {}
 
-	local function pushBall(inst)
-		if not inst or not inst.Parent then
-			return
+	local function pushCandidate(inst)
+		local p = ResolveBallPart(inst)
+		if p and p.Parent and not seen[p] then
+			seen[p] = true
+			table.insert(parts, p)
 		end
-		if inst:IsA("BasePart") then
-			table.insert(out, inst)
-		elseif inst:IsA("Model") then
-			local p = inst.PrimaryPart or inst:FindFirstChild("Ball") or inst:FindFirstChildWhichIsA("BasePart")
-			if p then
-				table.insert(out, p)
+	end
+
+	-- 1. Standard Balls folder
+	local ballsFolder = workspace:FindFirstChild("Balls")
+	if ballsFolder then
+		for _, child in ipairs(ballsFolder:GetChildren()) do
+			pushCandidate(child)
+		end
+	end
+
+	-- 2. Runtime folder (safely unwrapping Folders/Models)
+	local runtimeFolder = workspace:FindFirstChild("Runtime")
+	if runtimeFolder then
+		for _, child in ipairs(runtimeFolder:GetChildren()) do
+			local n = string.lower(child.Name)
+			local isBallLike = string.find(n, "ball")
+				or child:GetAttribute("realBall") ~= nil
+				or child:GetAttribute("target") ~= nil
+				or child:GetAttribute("Target") ~= nil
+				or child:GetAttribute("speed") ~= nil
+			if isBallLike then
+				pushCandidate(child)
 			end
 		end
 	end
 
-	if ballsFolder then
-		for _, child in ipairs(ballsFolder:GetChildren()) do
-			pushBall(child)
-		end
-	end
-
-	if #out == 0 then
+	-- 3. Fallback scan if none matched above
+	if #parts == 0 then
 		for _, desc in ipairs(workspace:GetDescendants()) do
-			if desc:IsA("BasePart") then
+			if desc:IsA("BasePart") and not seen[desc] then
 				local n = string.lower(desc.Name)
-				local pn = desc.Parent and string.lower(desc.Parent.Name) or ""
-				if string.find(n, "ball") or string.find(pn, "ball") then
-					if desc:GetAttribute("realBall") ~= nil or desc:GetAttribute("target") ~= nil or desc:GetAttribute("speed") ~= nil or desc.Shape == Enum.PartType.Ball then
-						table.insert(out, desc)
-					end
+				if string.find(n, "ball") and (desc:GetAttribute("realBall") ~= nil or desc:GetAttribute("target") ~= nil or desc.Shape == Enum.PartType.Ball) then
+					seen[desc] = true
+					table.insert(parts, desc)
 				end
 			end
 		end
 	end
 
-	return out
+	return parts
 end
 
-local function ReadBallData(part)
+local function ReadBallTelemetry(part)
 	if not part or not part.Parent then
 		return nil
 	end
@@ -209,36 +246,64 @@ local function ReadBallData(part)
 
 	local pos = part.Position
 	local vel = part.AssemblyLinearVelocity
-	local attrSpeed = part:GetAttribute("speed")
+	local container = part.Parent
+
+	local attrSpeed = part:GetAttribute("speed") or (container and container:GetAttribute("speed"))
 	local speed = (type(attrSpeed) == "number" and attrSpeed > 0) and attrSpeed or vel.Magnitude
 
 	local targetName = "None"
 	local ownerName = "Unknown"
 	local targetsMe = false
 
-	local tAttr = part:GetAttribute("target") or part:GetAttribute("Target")
-	if type(tAttr) == "string" and tAttr ~= "" then
-		targetName = tAttr
-		targetsMe = (tAttr == LocalPlayer.Name)
-	elseif typeof(tAttr) == "Instance" then
-		targetName = tAttr.Name
-		targetsMe = (tAttr == LocalPlayer) or (LocalPlayer.Character and tAttr:IsDescendantOf(LocalPlayer.Character))
+	local function checkTargetSource(obj)
+		if not obj then
+			return
+		end
+		local tAttr = obj:GetAttribute("target") or obj:GetAttribute("Target")
+		if type(tAttr) == "string" and tAttr ~= "" then
+			targetName = tAttr
+			if tAttr == LocalPlayer.Name then
+				targetsMe = true
+			end
+		elseif typeof(tAttr) == "Instance" then
+			targetName = tAttr.Name
+			if tAttr == LocalPlayer or (LocalPlayer.Character and tAttr:IsDescendantOf(LocalPlayer.Character)) then
+				targetsMe = true
+			end
+		end
+
+		local tVal = obj:FindFirstChild("Target") or obj:FindFirstChild("target")
+		if tVal and tVal:IsA("ObjectValue") and tVal.Value then
+			targetName = tVal.Value.Name
+			if tVal.Value == LocalPlayer or (LocalPlayer.Character and tVal.Value:IsDescendantOf(LocalPlayer.Character)) then
+				targetsMe = true
+			end
+		elseif tVal and tVal:IsA("StringValue") and tVal.Value ~= "" then
+			targetName = tVal.Value
+			if tVal.Value == LocalPlayer.Name then
+				targetsMe = true
+			end
+		end
+
+		local oAttr = obj:GetAttribute("owner") or obj:GetAttribute("Owner") or obj:GetAttribute("from")
+		if type(oAttr) == "string" and oAttr ~= "" then
+			ownerName = oAttr
+		elseif typeof(oAttr) == "Instance" then
+			ownerName = oAttr.Name
+		end
 	end
 
-	local tChild = part:FindFirstChild("Target") or part:FindFirstChild("target")
-	if tChild and tChild:IsA("ObjectValue") and tChild.Value then
-		targetName = tChild.Value.Name
-		targetsMe = (tChild.Value == LocalPlayer) or (LocalPlayer.Character and tChild.Value:IsDescendantOf(LocalPlayer.Character))
-	elseif tChild and tChild:IsA("StringValue") and tChild.Value ~= "" then
-		targetName = tChild.Value
-		targetsMe = (tChild.Value == LocalPlayer.Name)
+	checkTargetSource(part)
+	if container and container ~= workspace and container.Name ~= "Balls" and container.Name ~= "Runtime" then
+		checkTargetSource(container)
 	end
 
-	local oAttr = part:GetAttribute("owner") or part:GetAttribute("Owner") or part:GetAttribute("from")
-	if type(oAttr) == "string" and oAttr ~= "" then
-		ownerName = oAttr
-	elseif typeof(oAttr) == "Instance" then
-		ownerName = oAttr.Name
+	-- Also check if a Highlight is attached to character or ball indicating active target
+	if not targetsMe and LocalPlayer.Character and LocalPlayer.Character:FindFirstChildWhichIsA("Highlight") then
+		targetsMe = true
+		if targetName == "None" then
+			targetName = LocalPlayer.Name
+		end
 	end
 
 	local delta = hrp.Position - pos
@@ -260,67 +325,109 @@ local function ReadBallData(part)
 	}
 end
 
-local function PickBall()
-	local parts = CollectBallParts()
+local function SelectBall()
+	local parts = CollectActiveBalls()
 	if #parts == 0 then
 		return nil
 	end
 
 	if State.DetectionMode == "First" then
-		return ReadBallData(parts[1])
-	elseif State.DetectionMode == "OwnerFiltered" then
-		local chosen = nil
+		return ReadBallTelemetry(parts[1])
+	elseif State.DetectionMode == "TargetedOnly" then
+		local best = nil
 		for _, p in ipairs(parts) do
-			local d = ReadBallData(p)
-			if d and (d.TargetsMe or d.Owner ~= "Unknown") then
-				if not chosen or d.Distance < chosen.Distance then
-					chosen = d
+			local d = ReadBallTelemetry(p)
+			if d and d.TargetsMe then
+				if not best or d.Distance < best.Distance then
+					best = d
 				end
 			end
 		end
-		return chosen or ReadBallData(parts[1])
+		return best
 	else
-		local chosen = nil
+		local best = nil
 		for _, p in ipairs(parts) do
-			local d = ReadBallData(p)
-			if d and (not chosen or d.Distance < chosen.Distance) then
-				chosen = d
+			local d = ReadBallTelemetry(p)
+			if d and (not best or d.Distance < best.Distance) then
+				best = d
 			end
 		end
-		return chosen
+		return best
 	end
-end
-
-local function FireCombatRemote(actionType)
-	if not State.Master then
-		return false
-	end
-	local remote = (actionType == "Swing") and (GameTargets.SwingRemote or GameTargets.ParryRemote)
-		or (GameTargets.ParryRemote or GameTargets.SwingRemote)
-	if not remote then
-		return false
-	end
-
-	local ok = pcall(function()
-		if remote:IsA("RemoteEvent") then
-			remote:FireServer()
-		elseif remote:IsA("RemoteFunction") then
-			remote:InvokeServer()
-		end
-	end)
-
-	if ok then
-		State.LastParryClock = os.clock()
-		State.LastParryResult = (actionType == "Swing") and "Swing OK" or "Parry OK"
-		return true
-	end
-
-	State.LastParryResult = "Remote Err"
-	return false
 end
 
 -- ============================================================================
--- 2. VISUAL OVERLAYS (DRAWING + DRIBBLE TIMING BAR)
+-- 2. SAFE PARRY EXECUTION (INPUT + OPTIONAL REMOTE, HUMANIZED CADENCE)
+-- ============================================================================
+local function SendNaturalParryInput()
+	if not VirtualInputManager then
+		return false
+	end
+	local ok = pcall(function()
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+		task.defer(function()
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+			end)
+		end)
+	end)
+	return ok
+end
+
+local function TriggerParryAction(kind)
+	if not State.Master then
+		return false
+	end
+
+	local executed = false
+	local label = "Failed"
+
+	if State.ParryMethod == "InputOnly" then
+		executed = SendNaturalParryInput()
+		label = executed and "Input (F)" or "Input Unavailable"
+	elseif State.ParryMethod == "RemoteOnly" then
+		local remote = (kind == "Swing") and GameTargets.SwingRemote or GameTargets.ParryRemote
+		if remote then
+			executed = pcall(function()
+				if remote:IsA("RemoteEvent") then
+					remote:FireServer()
+				elseif remote:IsA("RemoteFunction") then
+					remote:InvokeServer()
+				end
+			end)
+			label = executed and ("Remote (" .. remote.Name .. ")") or "Remote Blocked"
+		else
+			label = "No Remote"
+		end
+	else
+		-- Hybrid: natural input first, remote fallback if needed
+		executed = SendNaturalParryInput()
+		if executed then
+			label = "Hybrid Input"
+		else
+			local remote = (kind == "Swing") and GameTargets.SwingRemote or GameTargets.ParryRemote
+			if remote then
+				executed = pcall(function()
+					if remote:IsA("RemoteEvent") then
+						remote:FireServer()
+					elseif remote:IsA("RemoteFunction") then
+						remote:InvokeServer()
+					end
+				end)
+				label = executed and "Hybrid Remote" or "Blocked"
+			end
+		end
+	end
+
+	local jitterSec = (math.random(-State.HumanJitterMs, State.HumanJitterMs)) / 1000
+	State.LastParryClock = os.clock()
+	State.NextCooldownSec = math.max(0.11, 0.15 + jitterSec)
+	State.LastParryResult = label
+	return executed
+end
+
+-- ============================================================================
+-- 3. VISUALS & TIMING BAR
 -- ============================================================================
 local ESP = {
 	Circle = nil,
@@ -368,12 +475,10 @@ local function InitESP()
 	sg.ResetOnSpawn = false
 	sg.IgnoreGuiInset = true
 	sg.DisplayOrder = 40
-	local parentOk = false
-	pcall(function()
+	local okGui = pcall(function()
 		sg.Parent = CoreGui
-		parentOk = true
 	end)
-	if not parentOk and LocalPlayer then
+	if not okGui and LocalPlayer then
 		sg.Parent = LocalPlayer:WaitForChild("PlayerGui")
 	end
 	AddInst(sg)
@@ -502,26 +607,30 @@ local function RenderESP(ball)
 end
 
 -- ============================================================================
--- 3. COMBAT LOGIC (AUTO PARRY, AUTO SPAM, DRIBBLE)
+-- 4. COMBAT ENGINE STEPS (PARRY, SPAM, DRIBBLE)
 -- ============================================================================
-local function RunAutoParry(ball)
+local function StepAutoParry(ball)
 	State.AssistedCue = false
 	if not State.Master or not State.AutoParry or not ball then
 		return
 	end
 
+	if State.DetectionMode == "TargetedOnly" and not ball.TargetsMe then
+		return
+	end
+
 	local pingSec = State.PingComp and (UpdatePing() / 1000) or 0
 	local offsetSec = State.ParryOffsetMs / 1000
-	local leadSec = math.max(0, pingSec + offsetSec)
+	local jitterSec = (math.random(-State.HumanJitterMs, State.HumanJitterMs)) / 1000
+	local leadSec = math.max(0, pingSec + offsetSec + jitterSec)
 
 	local inRange = ball.Distance <= State.ReactionWindow
-	local incoming = ball.ClosingSpeed > 2
-	local targetOk = (State.DetectionMode ~= "OwnerFiltered") or ball.TargetsMe or (ball.Target == "None")
+	local approaching = ball.ClosingSpeed > 2
 
-	if inRange and incoming and targetOk and ball.TimeToImpact <= (0.28 + leadSec) then
-		if (os.clock() - State.LastParryClock) >= 0.14 then
-			local sent = FireCombatRemote("Parry")
-			if not sent and State.AssistedFallback then
+	if inRange and approaching and ball.TimeToImpact <= (0.28 + leadSec) then
+		if (os.clock() - State.LastParryClock) >= State.NextCooldownSec then
+			local ok = TriggerParryAction("Parry")
+			if not ok and State.AssistedFallback then
 				State.AssistedCue = true
 				State.LastParryResult = "Assisted Cue"
 			end
@@ -529,7 +638,7 @@ local function RunAutoParry(ball)
 	end
 end
 
-local function RunAutoSpam(dt, ball)
+local function StepAutoSpam(dt, ball)
 	if not State.Master or not State.AutoSpam then
 		return
 	end
@@ -557,18 +666,19 @@ local function RunAutoSpam(dt, ball)
 		return
 	end
 
-	local intervalSec = math.max(0.045, State.SpamIntervalMs / 1000)
+	local jitterSec = (math.random(-State.HumanJitterMs, State.HumanJitterMs)) / 1000
+	local intervalSec = math.max(0.06, (State.SpamIntervalMs / 1000) + jitterSec)
 	State.SpamAccum = State.SpamAccum + dt
 	if State.SpamAccum >= intervalSec then
 		State.SpamAccum = 0
-		FireCombatRemote("Swing")
+		TriggerParryAction("Swing")
 		if State.SpamMode == "Burst" and State.BurstLeft > 0 then
 			State.BurstLeft = State.BurstLeft - 1
 		end
 	end
 end
 
-local function RunDribble(ball)
+local function StepDribble(ball)
 	if not ball then
 		return
 	end
@@ -586,17 +696,17 @@ local function RunDribble(ball)
 	if State.Master and State.Dribble then
 		local winSec = State.DribbleWindowMs / 1000
 		if ball.ClosingSpeed > State.DribbleMinSpeed and ball.TimeToImpact <= winSec then
-			if (os.clock() - State.LastParryClock) >= math.max(0.09, winSec * 0.45) then
-				FireCombatRemote("Parry")
+			if (os.clock() - State.LastParryClock) >= math.max(0.11, winSec * 0.5) then
+				TriggerParryAction("Parry")
 			end
 		end
 	end
 end
 
 -- ============================================================================
--- 4. PULSEUI WINDOW CONSTRUCTION (EXACT PULSEUI v1.0.0 API)
+-- 5. PULSEUI v1.0.0 INTERFACE
 -- ============================================================================
-local function LoadPulseLibrary()
+local function LoadPulseUI()
 	if type(PulseUI) == "table" and type(PulseUI.CreateWindow) == "function" then
 		return PulseUI
 	end
@@ -604,39 +714,39 @@ local function LoadPulseLibrary()
 end
 
 local function BuildHub()
-	local Lib = LoadPulseLibrary()
+	local Lib = LoadPulseUI()
 
 	local Win = Lib.CreateWindow({
 		Title = "PulseUI Blade Ball",
 		Icon = "sword",
 		Theme = "Obsidian",
-		Folder = "PulseUI_BladeBall",
+		Folder = "PulseUI_BladeBall_V2",
 		ToggleKey = Enum.KeyCode.RightShift,
 		OnClose = function()
-			if getgenv and getgenv().PULSEUI_BB_HUB_CLEANUP then
-				pcall(getgenv().PULSEUI_BB_HUB_CLEANUP)
+			if getgenv and getgenv().PULSEUI_BB_V2_CLEANUP then
+				pcall(getgenv().PULSEUI_BB_V2_CLEANUP)
 			end
 		end,
 	})
 
-	-- ---------------- MAIN TAB ----------------
+	-- MAIN TAB
 	local MainTab = Win:AddTab("Main", "home")
-	local MainLeft = MainTab:Section("Status & Master", "Left")
-	local MainRight = MainTab:Section("Live Telemetry", "Right")
+	local MainLeft = MainTab:Section("Control & Safety", "Left")
+	local MainRight = MainTab:Section("Live Game State", "Right")
 
 	local infoPlayer = MainRight:Info("Player", LocalPlayer.Name)
 	local infoPing = MainRight:Info("Ping", tostring(State.PingMs) .. " ms")
 	local infoTarget = MainRight:Info("Ball Target", "None")
 	local infoOwner = MainRight:Info("Ball Owner", "None")
-	local infoParry = MainRight:Info("Parry State", State.LastParryResult)
-	local infoActive = MainRight:Info("Active Systems", "Master Only")
+	local infoParry = MainRight:Info("Last Action", State.LastParryResult)
+	local infoSystems = MainRight:Info("Active Systems", "Standby")
 
-	local masterToggle = MainLeft:Toggle("Master Enable", State.Master, function(v)
+	MainLeft:Toggle("Master Enable", State.Master, function(v)
 		State.Master = v
-		Win:Notify(v and "Master systems enabled" or "Master systems paused", 2.5, "info", "Main")
+		Win:Notify(v and "Master switch enabled" or "Master switch paused", 2.5, "info", "Main")
 	end, "master_enable")
 
-	MainLeft:Button("Panic (Stop All Active)", function()
+	MainLeft:Button("Panic (Kill All Active)", function()
 		State.Master = false
 		State.AutoParry = false
 		State.AutoSpam = false
@@ -651,21 +761,25 @@ local function BuildHub()
 		if Win.Flags.auto_spam then Win.Flags.auto_spam.set(false, true) end
 		if Win.Flags.dribble_on then Win.Flags.dribble_on.set(false, true) end
 		if Win.Flags.visuals_on then Win.Flags.visuals_on.set(false, true) end
-		Win:Notify("All active features stopped", 3, "warning", "Panic")
+		Win:Notify("All active features disabled", 3, "warning", "Panic")
 	end, "siren", true)
 
-	MainLeft:Paragraph("PulseUI v" .. tostring(Lib.Version or "1.0.0") .. " | Remote: " .. GameTargets.RemoteSummary)
+	MainLeft:Paragraph("Safe External Mode | " .. GameTargets.RemoteSummary)
 
-	-- ---------------- AUTO PARRY TAB ----------------
+	-- AUTO PARRY TAB
 	local ParryTab = Win:AddTab("Auto Parry", "shield")
-	local ParryLeft = ParryTab:Section("Parry Controls", "Left")
-	local ParryRight = ParryTab:Section("Timing & Feedback", "Right")
+	local ParryLeft = ParryTab:Section("Parry Engine", "Left")
+	local ParryRight = ParryTab:Section("Timing & Humanizer", "Right")
 
 	ParryLeft:Toggle("Auto Parry", State.AutoParry, function(v)
 		State.AutoParry = v
 	end, "auto_parry")
 
-	ParryLeft:Dropdown("Detection Mode", { "Closest", "First", "OwnerFiltered" }, State.DetectionMode, function(v)
+	ParryLeft:Dropdown("Execution Mode", { "Hybrid", "InputOnly", "RemoteOnly" }, State.ParryMethod, function(v)
+		State.ParryMethod = v
+	end, "parry_method")
+
+	ParryLeft:Dropdown("Target Filter", { "Closest", "TargetedOnly", "First" }, State.DetectionMode, function(v)
 		State.DetectionMode = v
 	end, "detection_mode")
 
@@ -673,9 +787,9 @@ local function BuildHub()
 		State.PingComp = v
 	end, "ping_comp")
 
-	ParryLeft:Toggle("Assisted Timing Cue", State.AssistedFallback, function(v)
+	ParryLeft:Toggle("Assisted Fallback", State.AssistedFallback, function(v)
 		State.AssistedFallback = v
-	end, "assisted_cue")
+	end, "assisted_fallback")
 
 	ParryRight:Slider("Timing Offset", -120, 150, State.ParryOffsetMs, function(v)
 		State.ParryOffsetMs = v
@@ -685,13 +799,16 @@ local function BuildHub()
 		State.ReactionWindow = v
 	end, { step = 1, suffix = " st" }, "reaction_window")
 
-	local parryLastInfo = ParryRight:Info("Last Parry", "Never")
-	local parryModeInfo = ParryRight:Info("Execution", GameTargets.ParryRemote and "Remote Ready" or "Assisted Only")
+	ParryRight:Slider("Timing Jitter", 0, 25, State.HumanJitterMs, function(v)
+		State.HumanJitterMs = v
+	end, { step = 1, suffix = " ms" }, "human_jitter")
 
-	-- ---------------- AUTO SPAM TAB ----------------
+	local parryLastInfo = ParryRight:Info("Last Parry", "Never")
+
+	-- AUTO SPAM TAB
 	local SpamTab = Win:AddTab("Auto Spam", "zap")
 	local SpamLeft = SpamTab:Section("Spam Controls", "Left")
-	local SpamRight = SpamTab:Section("Conditions & Burst", "Right")
+	local SpamRight = SpamTab:Section("Trigger Conditions", "Right")
 
 	SpamLeft:Toggle("Auto Spam", State.AutoSpam, function(v)
 		State.AutoSpam = v
@@ -708,8 +825,8 @@ local function BuildHub()
 		end
 	end, "spam_mode")
 
-	SpamLeft:Slider("Spam Interval", 45, 350, State.SpamIntervalMs, function(v)
-		State.SpamIntervalMs = math.max(45, v)
+	SpamLeft:Slider("Spam Interval", 60, 350, State.SpamIntervalMs, function(v)
+		State.SpamIntervalMs = math.max(60, v)
 	end, { step = 5, suffix = " ms" }, "spam_interval")
 
 	SpamRight:Dropdown("Condition", { "NearBall", "InCombat", "Always" }, State.SpamCondition, function(v)
@@ -729,7 +846,7 @@ local function BuildHub()
 			"flame",
 		},
 		{
-			"Toggle Spam",
+			"Toggle Active",
 			function()
 				State.ToggleFiring = not State.ToggleFiring
 			end,
@@ -737,10 +854,10 @@ local function BuildHub()
 		},
 	})
 
-	-- ---------------- DRIBBLE TAB ----------------
+	-- DRIBBLE TAB
 	local DribbleTab = Win:AddTab("Dribble", "activity")
-	local DribbleLeft = DribbleTab:Section("Dribble Chain", "Left")
-	local DribbleRight = DribbleTab:Section("Timing Window", "Right")
+	local DribbleLeft = DribbleTab:Section("Dribble Assist", "Left")
+	local DribbleRight = DribbleTab:Section("Window & Chain", "Right")
 
 	DribbleLeft:Toggle("Dribble Assistant", State.Dribble, function(v)
 		State.Dribble = v
@@ -758,7 +875,7 @@ local function BuildHub()
 
 	DribbleLeft:Button("Reset Chain", function()
 		State.ParryChain = 0
-		Win:Notify("Parry chain reset to 0", 2, "info", "Dribble")
+		Win:Notify("Chain counter reset to 0", 2, "info", "Dribble")
 	end, "refresh-cw")
 
 	DribbleRight:Slider("Dribble Window", 60, 600, State.DribbleWindowMs, function(v)
@@ -771,10 +888,10 @@ local function BuildHub()
 
 	local dribbleChainInfo = DribbleRight:Info("Chain Count", "0")
 
-	-- ---------------- VISUALS TAB ----------------
+	-- VISUALS TAB
 	local VisTab = Win:AddTab("Visuals", "eye")
-	local VisLeft = VisTab:Section("Ball Indicators", "Left")
-	local VisRight = VisTab:Section("Telemetry & Style", "Right")
+	local VisLeft = VisTab:Section("Ball ESP", "Left")
+	local VisRight = VisTab:Section("Readouts & Accent", "Right")
 
 	VisLeft:Toggle("Enable Visuals", State.Visuals, function(v)
 		State.Visuals = v
@@ -796,7 +913,7 @@ local function BuildHub()
 		State.TargetInfo = v
 	end, "target_info")
 
-	VisRight:Slider("Indicator Size", 6, 32, State.IndicatorSize, function(v)
+	VisRight:Slider("Tracker Size", 6, 32, State.IndicatorSize, function(v)
 		State.IndicatorSize = v
 	end, { step = 1, suffix = " px" }, "indicator_size")
 
@@ -808,10 +925,10 @@ local function BuildHub()
 		Win:SetColor("Accent", c)
 	end, "accent_color")
 
-	-- ---------------- SETTINGS TAB ----------------
+	-- SETTINGS TAB
 	local SettingsTab = Win:AddTab("Settings", "settings", true)
 	local SetLeft = SettingsTab:Section("UI & Performance", "Left")
-	local SetRight = SettingsTab:Section("Config & Cleanup", "Right")
+	local SetRight = SettingsTab:Section("Profile & Unload", "Right")
 
 	SetLeft:Keybind("Toggle UI Key", Enum.KeyCode.RightShift, function(kc)
 		Win.ToggleKey = kc
@@ -825,7 +942,7 @@ local function BuildHub()
 		Win:SetScale(v / 100)
 	end, { step = 5, suffix = "%" }, "ui_scale")
 
-	SetRight:TextBox("Config Name", State.ConfigName, function(txt)
+	SetRight:TextBox("Profile Name", State.ConfigName, function(txt)
 		if txt and txt ~= "" then
 			State.ConfigName = txt
 		end
@@ -854,17 +971,17 @@ local function BuildHub()
 		Win:RequestClose()
 	end, "log-out", true)
 
-	-- ---------------- MAIN LOOPS ----------------
+	-- RUNTIME LOOPS
 	local statsAccum = 0
 	AddConn(RunService.Heartbeat:Connect(function(dt)
 		if State.Unloaded then
 			return
 		end
 
-		local ball = PickBall()
-		RunDribble(ball)
-		RunAutoParry(ball)
-		RunAutoSpam(dt, ball)
+		local ball = SelectBall()
+		StepDribble(ball)
+		StepAutoParry(ball)
+		StepAutoSpam(dt, ball)
 
 		local step = State.PerfMode and 0.25 or 0.10
 		statsAccum = statsAccum + dt
@@ -879,14 +996,13 @@ local function BuildHub()
 
 			local ago = (State.LastParryClock > 0) and string.format("%.1fs ago", os.clock() - State.LastParryClock) or "Never"
 			parryLastInfo:Set(State.LastParryResult .. " (" .. ago .. ")")
-			parryModeInfo:Set(GameTargets.ParryRemote and "Remote Ready" or "Assisted Only")
 
 			local active = {}
 			if State.AutoParry then table.insert(active, "Parry") end
 			if State.AutoSpam then table.insert(active, "Spam") end
 			if State.Dribble then table.insert(active, "Dribble") end
-			if State.Visuals then table.insert(active, "ESP") end
-			infoActive:Set(#active > 0 and table.concat(active, ", ") or (State.Master and "Standby" or "Paused"))
+			if State.Visuals then table.insert(active, "Visuals") end
+			infoSystems:Set(#active > 0 and table.concat(active, ", ") or (State.Master and "Standby" or "Paused"))
 		end
 	end))
 
@@ -902,7 +1018,7 @@ local function BuildHub()
 			end
 			renderAccum = 0
 		end
-		RenderESP(PickBall())
+		RenderESP(SelectBall())
 	end))
 
 	AddConn(UserInputService.InputBegan:Connect(function(input, processed)
@@ -932,12 +1048,12 @@ local function BuildHub()
 		State.BurstLeft = 0
 	end))
 
-	Win:Notify("Blade Ball Hub ready (" .. GameTargets.RemoteSummary .. ")", 3, "info", "PulseUI")
+	Win:Notify("Blade Ball v2 loaded (" .. GameTargets.RemoteSummary .. ")", 3, "info", "PulseUI")
 	return Win
 end
 
 -- ============================================================================
--- 5. MASTER TEARDOWN & STARTUP
+-- 6. CLEANUP & INITIALIZATION
 -- ============================================================================
 local BuiltWindow = nil
 
@@ -958,14 +1074,6 @@ local function CleanupAll()
 		pcall(function()
 			c:Disconnect()
 		end)
-	end
-
-	for i = #RemoteHooks, 1, -1 do
-		local fn = RemoteHooks[i]
-		RemoteHooks[i] = nil
-		if type(fn) == "function" then
-			pcall(fn)
-		end
 	end
 
 	HideESP()
@@ -994,12 +1102,12 @@ local function CleanupAll()
 	end
 
 	if getgenv then
-		getgenv().PULSEUI_BB_HUB_CLEANUP = nil
+		getgenv().PULSEUI_BB_V2_CLEANUP = nil
 	end
 end
 
 if getgenv then
-	getgenv().PULSEUI_BB_HUB_CLEANUP = CleanupAll
+	getgenv().PULSEUI_BB_V2_CLEANUP = CleanupAll
 end
 
 ResolveRemotes()
