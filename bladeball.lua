@@ -357,7 +357,7 @@ local function SelectBall()
 end
 
 -- ============================================================================
--- 2. SAFE PARRY EXECUTION (INPUT + OPTIONAL REMOTE, HUMANIZED CADENCE)
+-- 2. SAFE PARRY EXECUTION (INPUT + CLICK + OPTIONAL REMOTE)
 -- ============================================================================
 local function SendNaturalParryInput()
 	if not VirtualInputManager then
@@ -365,9 +365,27 @@ local function SendNaturalParryInput()
 	end
 	local ok = pcall(function()
 		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-		task.defer(function()
+		task.delay(0.03, function()
 			pcall(function()
 				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+			end)
+		end)
+	end)
+	return ok
+end
+
+local function SendParryClickFallback()
+	if not VirtualInputManager then
+		return false
+	end
+	local cam = workspace.CurrentCamera
+	local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+	local x, y = math.floor(vp.X * 0.5), math.floor(vp.Y * 0.5)
+	local ok = pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+		task.delay(0.03, function()
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
 			end)
 		end)
 	end)
@@ -383,8 +401,8 @@ local function TriggerParryAction(kind)
 	local label = "Failed"
 
 	if State.ParryMethod == "InputOnly" then
-		executed = SendNaturalParryInput()
-		label = executed and "Input (F)" or "Input Unavailable"
+		executed = SendNaturalParryInput() or SendParryClickFallback()
+		label = executed and "Input (F/Click)" or "Input Unavailable"
 	elseif State.ParryMethod == "RemoteOnly" then
 		local remote = (kind == "Swing") and GameTargets.SwingRemote or GameTargets.ParryRemote
 		if remote then
@@ -400,8 +418,11 @@ local function TriggerParryAction(kind)
 			label = "No Remote"
 		end
 	else
-		-- Hybrid: natural input first, remote fallback if needed
+		-- Hybrid: try F key, then click fallback, then remote if present
 		executed = SendNaturalParryInput()
+		if not executed then
+			executed = SendParryClickFallback()
+		end
 		if executed then
 			label = "Hybrid Input"
 		else
@@ -421,7 +442,7 @@ local function TriggerParryAction(kind)
 
 	local jitterSec = (math.random(-State.HumanJitterMs, State.HumanJitterMs)) / 1000
 	State.LastParryClock = os.clock()
-	State.NextCooldownSec = math.max(0.11, 0.15 + jitterSec)
+	State.NextCooldownSec = math.max(0.11, 0.14 + jitterSec)
 	State.LastParryResult = label
 	return executed
 end
@@ -609,95 +630,39 @@ end
 -- ============================================================================
 -- 4. COMBAT ENGINE STEPS (PARRY, SPAM, DRIBBLE)
 -- ============================================================================
+local PrevBallDist = nil
+
 local function StepAutoParry(ball)
 	State.AssistedCue = false
 	if not State.Master or not State.AutoParry or not ball then
+		PrevBallDist = nil
 		return
 	end
 
 	if State.DetectionMode == "TargetedOnly" and not ball.TargetsMe then
+		PrevBallDist = ball.Distance
 		return
 	end
+
+	local dist = ball.Distance
+	local gettingCloser = (PrevBallDist ~= nil) and (dist < (PrevBallDist - 0.15))
+	PrevBallDist = dist
 
 	local pingSec = State.PingComp and (UpdatePing() / 1000) or 0
 	local offsetSec = State.ParryOffsetMs / 1000
 	local jitterSec = (math.random(-State.HumanJitterMs, State.HumanJitterMs)) / 1000
 	local leadSec = math.max(0, pingSec + offsetSec + jitterSec)
 
-	local inRange = ball.Distance <= State.ReactionWindow
-	local approaching = ball.ClosingSpeed > 2
+	local inRange = dist <= State.ReactionWindow
+	local approaching = (ball.ClosingSpeed > 1) or gettingCloser or (ball.Speed > 8 and dist < (State.ReactionWindow * 0.7))
+	local timeReady = (ball.TimeToImpact <= (0.34 + leadSec)) or (dist <= math.min(State.ReactionWindow, 18))
 
-	if inRange and approaching and ball.TimeToImpact <= (0.28 + leadSec) then
+	if inRange and approaching and timeReady then
 		if (os.clock() - State.LastParryClock) >= State.NextCooldownSec then
 			local ok = TriggerParryAction("Parry")
 			if not ok and State.AssistedFallback then
 				State.AssistedCue = true
 				State.LastParryResult = "Assisted Cue"
-			end
-		end
-	end
-end
-
-local function StepAutoSpam(dt, ball)
-	if not State.Master or not State.AutoSpam then
-		return
-	end
-
-	local condOk = false
-	if State.SpamCondition == "Always" then
-		condOk = true
-	elseif State.SpamCondition == "InCombat" then
-		condOk = (ball ~= nil) and (ball.TargetsMe or ball.Distance <= State.SpamNearDist)
-	else
-		condOk = (ball ~= nil) and (ball.Distance <= State.SpamNearDist)
-	end
-
-	local active = false
-	if State.SpamMode == "Hold" then
-		active = State.HoldFiring
-	elseif State.SpamMode == "Toggle" then
-		active = State.ToggleFiring
-	elseif State.SpamMode == "Burst" then
-		active = State.BurstLeft > 0
-	end
-
-	if not (condOk and active) then
-		State.SpamAccum = 0
-		return
-	end
-
-	local jitterSec = (math.random(-State.HumanJitterMs, State.HumanJitterMs)) / 1000
-	local intervalSec = math.max(0.06, (State.SpamIntervalMs / 1000) + jitterSec)
-	State.SpamAccum = State.SpamAccum + dt
-	if State.SpamAccum >= intervalSec then
-		State.SpamAccum = 0
-		TriggerParryAction("Swing")
-		if State.SpamMode == "Burst" and State.BurstLeft > 0 then
-			State.BurstLeft = State.BurstLeft - 1
-		end
-	end
-end
-
-local function StepDribble(ball)
-	if not ball then
-		return
-	end
-
-	if State.PrevBallPart == ball.Part and State.PrevBallVel.Magnitude > State.DribbleMinSpeed and ball.Velocity.Magnitude > State.DribbleMinSpeed then
-		local dot = State.PrevBallVel.Unit:Dot(ball.Velocity.Unit)
-		if dot < -0.25 and ball.Distance <= (State.ReactionWindow * 1.4) then
-			State.ParryChain = State.ParryChain + 1
-		end
-	end
-
-	State.PrevBallPart = ball.Part
-	State.PrevBallVel = ball.Velocity
-
-	if State.Master and State.Dribble then
-		local winSec = State.DribbleWindowMs / 1000
-		if ball.ClosingSpeed > State.DribbleMinSpeed and ball.TimeToImpact <= winSec then
-			if (os.clock() - State.LastParryClock) >= math.max(0.11, winSec * 0.5) then
-				TriggerParryAction("Parry")
 			end
 		end
 	end
